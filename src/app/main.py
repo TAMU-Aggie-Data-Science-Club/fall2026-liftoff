@@ -727,7 +727,10 @@ metric_rows = [
     ],
 ]
 
-for metrics in metric_rows:
+for row_number, metrics in enumerate(metric_rows):
+    if row_number:
+        # Same spacing between the rows as the "medium" gap between cards.
+        st.markdown('<div style="height:16px"></div>', unsafe_allow_html=True)
     for column, (label, value, icon_name) in zip(st.columns(len(metrics), gap="medium"), metrics):
         with column:
             st.markdown(
