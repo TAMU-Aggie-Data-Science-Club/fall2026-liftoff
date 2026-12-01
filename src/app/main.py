@@ -1,9 +1,23 @@
 
 import json
 import math
+import pickle
+import sys
+from pathlib import Path
+
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
+
+# The app runs as `streamlit run src/app/main.py`; put the repo root on the path to import src.models.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from src.models.train_model import (  # noqa: E402
+    MODEL_PATH,
+    low_weather_go_flag,
+    predict_delay_probability,
+)
 
 from components.charts import (
     create_3d_trajectory_figure,
@@ -432,7 +446,7 @@ preset_values = {
 
 defaults = {
     "rocket": "Falcon 9",
-    "mass": 10,
+    "mass": 15500,  # median payload of the launches the delay model was trained on
     "weather": "Clear",
     "wind_speed": 4.47,
     "mission_preset": "Custom Mission",
@@ -471,10 +485,12 @@ with st.sidebar:
             key="rocket",
         )
 
+        # Range covers the historical launches the delay model was trained on (20-18,940 kg).
         mass = st.slider(
             "Payload Mass (kg)",
-            min_value=10,
-            max_value=1000,
+            min_value=0,
+            max_value=20000,
+            step=100,
             key="mass",
         )
 
@@ -491,6 +507,26 @@ with st.sidebar:
             step=0.1,
             format="%.2f",
             key="wind_speed",
+        )
+
+        # Surface weather at the pad, used by the delay model. Defaults are the training-data medians.
+        temperature_c = st.number_input(
+            "Temperature (°C)", min_value=-20.0, max_value=50.0, value=20.8
+        )
+        precipitation_mm = st.number_input(
+            "Precipitation (mm)", min_value=0.0, max_value=50.0, value=0.0
+        )
+        cloud_cover_pct = st.number_input(
+            "Cloud Cover (%)", min_value=0.0, max_value=100.0, value=44.5
+        )
+        weather_go_pct = st.number_input(
+            "Weather GO Forecast % (optional)",
+            min_value=0.0,
+            max_value=100.0,
+            value=None,
+            placeholder="Leave empty if no forecast yet",
+            help="The 45th Weather Squadron's GO %, usually posted 1-2 days before launch. "
+            "Only whether it is under 50% affects the prediction.",
         )
 
     st.markdown(
@@ -516,17 +552,47 @@ with st.sidebar:
 # READINESS ESTIMATES
 # ============================================================
 
-# Illustrative rules until real ML and physics integration.
-
+# GO/NO-GO is an illustrative wind/weather rule until physics integration.
 if weather in ("High Winds", "Storm") or wind_speed >= 17.88:
     launch_status = "NO-GO"
-    risk = 85
 elif wind_speed >= 11.18:
     launch_status = "NO-GO"
-    risk = 55
 else:
     launch_status = "GO"
-    risk = 10
+
+MPS_TO_KMH = 3.6  # the model's wind_speed_10m is in km/h
+MODEL_ROC_AUC = 0.63  # holdout ROC-AUC printed by train_model.py on 2026-12-01
+
+
+@st.cache_resource
+def load_delay_model():
+    """The saved delay model, or None if it has not been trained on this machine yet."""
+    if not MODEL_PATH.exists():
+        return None
+    with open(MODEL_PATH, "rb") as file:
+        return pickle.load(file)
+
+
+# Delay risk: calibrated probability from the delay model (MODELING.md), in percent.
+delay_model = load_delay_model()
+if delay_model is None:
+    risk = None
+    st.warning(
+        "No trained delay model found, so delay risk shows N/A. Run "
+        "`python src/models/train_model.py` to create models/baseline_model.pkl, "
+        "then restart the dashboard."
+    )
+else:
+    delay_features = pd.DataFrame([{
+        "temperature_2m": temperature_c,
+        "wind_speed_10m": wind_speed * MPS_TO_KMH,
+        "precipitation": precipitation_mm,
+        "cloud_cover": cloud_cover_pct,
+        "payload_mass_kg": mass,
+        "low_weather_go": low_weather_go_flag(weather_go_pct),
+        "rocket_type": rocket,
+    }])
+    risk = round(float(predict_delay_probability(delay_model, delay_features)[0]) * 100)
 
 max_q = 35.0
 
@@ -628,7 +694,7 @@ metric_columns = st.columns(4, gap="medium")
 
 metrics = [
     ("LAUNCH STATUS", launch_status, "rocket"),
-    ("DELAY / FAILURE RISK", f"{risk}%", "alert"),
+    ("DELAY RISK (ML MODEL)", "N/A" if risk is None else f"{risk}%", "alert"),
     ("MAX DYNAMIC PRESSURE", f"{max_q:.1f} kPa", "wind"),
     ("SURFACE WIND", f"{wind_speed:.2f} m/s", "wind"),
 ]
@@ -652,7 +718,8 @@ st.markdown(
     <div class="status-banner {banner_class}">
         <span>● &nbsp;{banner_text}</span>
         <span class="status-note">
-            Readiness and risk are preliminary estimates pending model integration.
+            Delay risk is the ML model's chance of a 3+ day slip (ROC-AUC {MODEL_ROC_AUC:.2f}, a rough
+            guide). GO/NO-GO is a simulated wind rule.
         </span>
     </div>
     """,
@@ -1452,10 +1519,14 @@ flight_briefing = {
     "payload_mass_kg": mass,
     "weather": weather,
     "wind_speed_mps": wind_speed,
+    "temperature_c": temperature_c,
+    "precipitation_mm": precipitation_mm,
+    "cloud_cover_pct": cloud_cover_pct,
+    "weather_go_pct": weather_go_pct,
     "launch_status": launch_status,
-    "estimated_risk_percent": risk,
+    "delay_risk_percent": risk,
     "max_q_kpa": max_q,
-    "data_source": "Illustrative estimates; model integration pending",
+    "data_source": "Delay risk from the ML delay model; status, Max Q and trajectory are illustrative",
 }
 
 json_col, csv_col = st.columns(2, gap="medium")
