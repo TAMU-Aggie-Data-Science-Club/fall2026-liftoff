@@ -68,7 +68,7 @@ Read through the responsibilities of each subteam and DM a.bisaria on Discord wi
 | 4 | Feature engineering | Rocket family, payload mass, site, weather at launch time, days since previous launch of the same core. | Members | Weeks 3–4 |
 | 5 | Outcome + delay models | One XGBoost classifier for on time vs delayed. Time-based CV. Changed 2026-11-17: the failure class and the delay-hours regressor were dropped, because failures were too rare (15 of 743) and the team chose to predict schedule slips. | Members | Weeks 4–5 |
 | 6 | Trajectory physics module | 2D ballistic → simple gravity turn, ODE-integrated. Compare against reported apogee/downrange for at least three real launches. | Members | Weeks 5–6 |
-| 7 | Streamlit dashboard | Launch explorer, per-launch prediction breakdown, trajectory plot with predicted vs. actual overlays. | Members + PM | Weeks 6–7 |
+| 7 | Streamlit dashboard | Launch explorer, per-launch prediction breakdown, trajectory plot with predicted vs. actual overlays. Update 2026-12-01: the mission-presets dashboard's Delay Risk card now shows the real delay prediction from the sidebar inputs (wired up while the dashboard team was unavailable; see ARCHITECTURE.md §4). GO/NO-GO, Max Q and the trajectory are still placeholders. | Members + PM | Weeks 6–7 |
 | 8 | Handoff & retro | Reproducibility check, short writeup, lessons learned. | PM | Week 8 |
 
 ## Timeline (rough)

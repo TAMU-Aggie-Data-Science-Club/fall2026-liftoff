@@ -69,6 +69,8 @@ Input:
 Output:
 - `delay_probability`: Predicted probability that the launch is delayed (more than 72 h past its target for SpaceX), a number between 0 and 1. The on-time probability is `1 - delay_probability`.
 
+**Implemented (2026-12-01):** the dashboard calls `predict_delay_probability(saved, features)` from `src.models.train_model`, with `saved` loaded from `models/baseline_model.pkl`. `features` is a one-row DataFrame built in `src/app/main.py` from the sidebar: temperature (°C), wind (entered in m/s, converted to km/h), precipitation (mm), cloud cover (%), payload mass (kg), rocket type, and `low_weather_go_flag(go_pct)` from the optional GO % field. The result fills the "Delay Risk" card and updates live as the sidebar changes. Launch site and the Weather Condition dropdown are not model inputs. This was wired up while the Dashboard & Integration team was unavailable, so the team should review the interface.
+
 ### Physics Module (`src.physics`)
 
 Proposed function: `simulate_trajectory(parameters)`
