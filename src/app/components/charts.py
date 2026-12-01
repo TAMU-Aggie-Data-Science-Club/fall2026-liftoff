@@ -85,31 +85,46 @@ def create_speed_time_figure(trajectory: TrajectoryData) -> go.Figure:
     return figure
 
 
-def create_3d_trajectory_figure(trajectory: TrajectoryData) -> go.Figure:
-    """Build an interactive 3D trajectory figure."""
+# Compass heading the flight is drawn along in the 3D chart: 45 deg = northeast, typical of
+# Cape Canaveral launches to the ISS and Starlink orbits. The solver itself is 2D.
+LAUNCH_HEADING_DEG = 45.0
+
+
+def create_3d_trajectory_figure(
+    trajectory: TrajectoryData, heading_deg: float = LAUNCH_HEADING_DEG
+) -> go.Figure:
+    """Build an interactive 3D trajectory figure, with the flight laid along heading_deg
+    (clockwise from north) on East/North ground axes. Crossrange is positive to the right."""
+    heading = np.radians(heading_deg)
+    east_km = (trajectory.downrange_m * np.sin(heading)
+               + trajectory.crossrange_m * np.cos(heading)) / 1_000
+    north_km = (trajectory.downrange_m * np.cos(heading)
+                - trajectory.crossrange_m * np.sin(heading)) / 1_000
+    downrange_km = np.hypot(trajectory.downrange_m, trajectory.crossrange_m) / 1_000
     figure = go.Figure(
         go.Scatter3d(
-            x=trajectory.downrange_m / 1_000,
-            y=trajectory.crossrange_m / 1_000,
+            x=east_km,
+            y=north_km,
             z=trajectory.altitude_m / 1_000,
             mode="lines",
             name="Trajectory",
             line={"color": trajectory.time_s, "colorscale": "Viridis", "width": 6},
-            customdata=trajectory.time_s,
+            customdata=np.column_stack([trajectory.time_s, downrange_km]),
             hovertemplate=(
-                "Downrange: %{x:.1f} km<br>"
-                "Crossrange: %{y:.1f} km<br>"
+                "East: %{x:.1f} km<br>"
+                "North: %{y:.1f} km<br>"
                 "Altitude: %{z:.1f} km<br>"
-                "Time: %{customdata:.1f} s<extra></extra>"
+                "Downrange: %{customdata[1]:.1f} km<br>"
+                "Time: %{customdata[0]:.1f} s<extra></extra>"
             ),
         )
     )
     figure.update_layout(
-        title="3D Flight Trajectory",
+        title=f"3D Flight Trajectory (heading {heading_deg:.0f}°)",
         title_x=0.5,
         scene={
-            "xaxis_title": "Downrange (km)",
-            "yaxis_title": "Crossrange (km)",
+            "xaxis_title": "East (km)",
+            "yaxis_title": "North (km)",
             "zaxis_title": "Altitude (km)",
             "aspectmode": "data",
         },

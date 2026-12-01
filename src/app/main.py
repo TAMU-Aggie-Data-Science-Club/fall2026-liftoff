@@ -652,7 +652,8 @@ apogee_text = flight_value_at("altitude_km", flight_events.get("apogee_time_s"),
 meco_speed_text = flight_value_at("velocity_mps", flight_events.get("burnout_time_s"), "{:,.0f} m/s")
 apogee_downrange_text = flight_value_at("downrange_km", flight_events.get("apogee_time_s"), "{:.0f} km")
 
-max_q = 35.0
+# Peak dynamic pressure during the climb, kPa (None if the simulation could not run).
+max_q = None if flight is None else flight_events["max_q_pa"] / 1000.0
 
 
 # ============================================================
@@ -756,7 +757,7 @@ metric_rows = [
         ("DELAY RISK (ML, 3 DAYS+)", "N/A" if delay_risk is None else f"{delay_risk}%", "calendar"),
     ],
     [
-        ("MAX DYNAMIC PRESSURE", f"{max_q:.1f} kPa", "wind"),
+        ("MAX DYNAMIC PRESSURE", "N/A" if max_q is None else f"{max_q:.1f} kPa", "wind"),
         ("SURFACE WIND", f"{wind_speed:.2f} m/s", "wind"),
     ],
 ]
@@ -1601,9 +1602,9 @@ flight_briefing = {
     "launch_status": launch_status,
     "slip_risk_percent": slip_risk,
     "delay_risk_percent": delay_risk,
-    "max_q_kpa": max_q,
-    "data_source": "Slip and delay risk from the ML models; trajectory from the physics solver; "
-    "status and Max Q are illustrative",
+    "max_q_kpa": None if max_q is None else round(max_q, 1),
+    "data_source": "Slip and delay risk from the ML models; trajectory and Max Q from the physics solver; "
+    "status is illustrative",
 }
 
 json_col, csv_col = st.columns(2, gap="medium")
