@@ -53,6 +53,7 @@ ICONS = {
     "mountain": '<path d="m8 3 4 8 3-3 7 13H2L8 3Z"/>',
     "gauge": '<path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/><path d="M12 2v2"/><path d="m4.93 4.93 1.42 1.42"/><path d="M2 12h2"/><path d="m19.07 4.93-1.42 1.42"/><path d="M20 12h2"/>',
     "pin": '<path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',
+    "calendar": '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/>',
 }
 
 
@@ -580,7 +581,7 @@ else:
     launch_status = "GO"
 
 MPS_TO_KMH = 3.6  # the models' wind inputs are in km/h
-SLIP_MODEL_ROC_AUC = 0.62  # slip model holdout ROC-AUC, MODELING.md §7 (2026-12-01)
+MODEL_ROC_AUC = 0.62  # holdout ROC-AUC of both slip and delay models, MODELING.md §7 (2026-12-01)
 
 
 @st.cache_resource
@@ -713,21 +714,26 @@ st.markdown(
 # FLIGHT READINESS
 # ============================================================
 
-metric_columns = st.columns(4, gap="medium")
-
-metrics = [
-    ("LAUNCH STATUS", launch_status, "rocket"),
-    ("SLIP RISK (ML, 12 H+)", "N/A" if slip_risk is None else f"{slip_risk}%", "alert"),
-    ("MAX DYNAMIC PRESSURE", f"{max_q:.1f} kPa", "wind"),
-    ("SURFACE WIND", f"{wind_speed:.2f} m/s", "wind"),
+# Row 1: the headline numbers (status and both ML risks). Row 2: flight conditions.
+metric_rows = [
+    [
+        ("LAUNCH STATUS", launch_status, "rocket"),
+        ("SLIP RISK (ML, 12 H+)", "N/A" if slip_risk is None else f"{slip_risk}%", "alert"),
+        ("DELAY RISK (ML, 3 DAYS+)", "N/A" if delay_risk is None else f"{delay_risk}%", "calendar"),
+    ],
+    [
+        ("MAX DYNAMIC PRESSURE", f"{max_q:.1f} kPa", "wind"),
+        ("SURFACE WIND", f"{wind_speed:.2f} m/s", "wind"),
+    ],
 ]
 
-for column, (label, value, icon_name) in zip(metric_columns, metrics):
-    with column:
-        st.markdown(
-            metric_card(label, value, icon_name),
-            unsafe_allow_html=True,
-        )
+for metrics in metric_rows:
+    for column, (label, value, icon_name) in zip(st.columns(len(metrics), gap="medium"), metrics):
+        with column:
+            st.markdown(
+                metric_card(label, value, icon_name),
+                unsafe_allow_html=True,
+            )
 
 if launch_status == "GO":
     banner_class = "status-go"
@@ -736,16 +742,14 @@ else:
     banner_class = "status-nogo"
     banner_text = "NO-GO — CONDITIONS EXCEED SIMULATED LAUNCH CRITERIA"
 
-delay_text = "N/A" if delay_risk is None else f"{delay_risk}%"
-
 st.markdown(
     f"""
     <div class="status-banner {banner_class}">
         <span>● &nbsp;{banner_text}</span>
         <span class="status-note">
-            Slip risk is the ML chance of launching 12+ h late (ROC-AUC {SLIP_MODEL_ROC_AUC:.2f}, a rough
-            guide; sharpest once a GO % is entered). 3+ day delay risk: {delay_text}.
-            GO/NO-GO is a simulated wind rule.
+            Slip and delay risk are ML chances of launching 12+ h and 3+ days late (ROC-AUC about
+            {MODEL_ROC_AUC:.2f}, a rough guide; sharpest once a GO % is entered). GO/NO-GO is a
+            simulated wind rule.
         </span>
     </div>
     """,
