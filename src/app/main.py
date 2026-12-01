@@ -15,8 +15,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from src.models.train_model import (  # noqa: E402
     MODEL_PATH,
-    low_weather_go_flag,
+    model_inputs,
     predict_delay_probability,
+    predict_slip_probability,
 )
 
 from components.charts import (
@@ -444,11 +445,19 @@ preset_values = {
     },
 }
 
+# Planned-day weather each Weather Condition fills in (all editable afterwards). Wind and gust
+# in m/s like the rest of the sidebar. Storm = 45 km/h wind, 80 km/h gusts, 20 mm rain, full cloud.
+weather_conditions = {
+    "Clear": {"wind_speed": 4.47, "gust_speed": 8.0, "precipitation_mm": 0.0, "cloud_cover_pct": 20.0},
+    "High Winds": {"wind_speed": 13.0, "gust_speed": 25.0, "precipitation_mm": 0.5, "cloud_cover_pct": 60.0},
+    "Storm": {"wind_speed": 12.5, "gust_speed": 22.2, "precipitation_mm": 20.0, "cloud_cover_pct": 100.0},
+}
+
 defaults = {
     "rocket": "Falcon 9",
     "mass": 15500,  # median payload of the launches the delay model was trained on
     "weather": "Clear",
-    "wind_speed": 4.47,
+    **weather_conditions["Clear"],
     "mission_preset": "Custom Mission",
 }
 
@@ -457,9 +466,17 @@ for key, value in defaults.items():
         st.session_state[key] = value
 
 
+def apply_weather_condition():
+    for key, value in weather_conditions[st.session_state["weather"]].items():
+        st.session_state[key] = value
+
+
 def apply_preset():
     selected = st.session_state["mission_preset"]
     if selected in preset_values:
+        # The preset's weather condition first, so the preset's own wind speed wins.
+        st.session_state["weather"] = preset_values[selected]["weather"]
+        apply_weather_condition()
         for key, value in preset_values[selected].items():
             st.session_state[key] = value
 
@@ -497,8 +514,10 @@ with st.sidebar:
     with st.expander("🌤️ Weather Environment", expanded=True):
         weather = st.selectbox(
             "Weather Condition",
-            ["Clear", "High Winds", "Storm"],
+            list(weather_conditions),
             key="weather",
+            on_change=apply_weather_condition,
+            help="Fills in the wind, gust, rain and cloud fields below.",
         )
 
         wind_speed = st.number_input(
@@ -509,15 +528,15 @@ with st.sidebar:
             key="wind_speed",
         )
 
-        # Surface weather at the pad, used by the delay model. Defaults are the training-data medians.
-        temperature_c = st.number_input(
-            "Temperature (°C)", min_value=-20.0, max_value=50.0, value=20.8
+        # Forecast for the planned launch day, used by the ML models (MODELING.md §3).
+        gust_speed = st.number_input(
+            "Max Wind Gust (m/s)", min_value=0.0, max_value=60.0, step=0.5, key="gust_speed"
         )
         precipitation_mm = st.number_input(
-            "Precipitation (mm)", min_value=0.0, max_value=50.0, value=0.0
+            "Daily Rain (mm)", min_value=0.0, max_value=100.0, step=0.5, key="precipitation_mm"
         )
         cloud_cover_pct = st.number_input(
-            "Cloud Cover (%)", min_value=0.0, max_value=100.0, value=44.5
+            "Mean Cloud Cover (%)", min_value=0.0, max_value=100.0, step=5.0, key="cloud_cover_pct"
         )
         weather_go_pct = st.number_input(
             "Weather GO Forecast % (optional)",
@@ -560,39 +579,43 @@ elif wind_speed >= 11.18:
 else:
     launch_status = "GO"
 
-MPS_TO_KMH = 3.6  # the model's wind_speed_10m is in km/h
-MODEL_ROC_AUC = 0.63  # holdout ROC-AUC printed by train_model.py on 2026-12-01
+MPS_TO_KMH = 3.6  # the models' wind inputs are in km/h
+SLIP_MODEL_ROC_AUC = 0.62  # slip model holdout ROC-AUC, MODELING.md §7 (2026-12-01)
 
 
 @st.cache_resource
-def load_delay_model():
-    """The saved delay model, or None if it has not been trained on this machine yet."""
+def load_models():
+    """The saved models, or None if not trained on this machine yet (or trained before
+    the slip model existed)."""
     if not MODEL_PATH.exists():
         return None
     with open(MODEL_PATH, "rb") as file:
-        return pickle.load(file)
+        saved = pickle.load(file)
+    return saved if "slip" in saved["models"] else None
 
 
-# Delay risk: calibrated probability from the delay model (MODELING.md), in percent.
-delay_model = load_delay_model()
-if delay_model is None:
-    risk = None
+# Risks from the ML models (MODELING.md §1), in percent. Slip = launched 12+ h late, the one
+# weather moves most; delay = 3+ days late.
+saved_models = load_models()
+if saved_models is None:
+    slip_risk = delay_risk = None
     st.warning(
-        "No trained delay model found, so delay risk shows N/A. Run "
-        "`python src/models/train_model.py` to create models/baseline_model.pkl, "
-        "then restart the dashboard."
+        "No up-to-date model file found, so the risks show N/A. Run "
+        "`python src/data/fetch_planned_weather.py`, `python src/data/build_features.py` and "
+        "`python src/models/train_model.py`, then restart the dashboard."
     )
 else:
-    delay_features = pd.DataFrame([{
-        "temperature_2m": temperature_c,
-        "wind_speed_10m": wind_speed * MPS_TO_KMH,
-        "precipitation": precipitation_mm,
-        "cloud_cover": cloud_cover_pct,
-        "payload_mass_kg": mass,
-        "low_weather_go": low_weather_go_flag(weather_go_pct),
-        "rocket_type": rocket,
-    }])
-    risk = round(float(predict_delay_probability(delay_model, delay_features)[0]) * 100)
+    launch_inputs = model_inputs(
+        rocket,
+        mass,
+        wind_speed_max_kmh=wind_speed * MPS_TO_KMH,
+        wind_gusts_max_kmh=gust_speed * MPS_TO_KMH,
+        precipitation_mm=precipitation_mm,
+        cloud_cover_pct=cloud_cover_pct,
+        weather_go_pct=weather_go_pct,
+    )
+    slip_risk = round(float(predict_slip_probability(saved_models, launch_inputs)[0]) * 100)
+    delay_risk = round(float(predict_delay_probability(saved_models, launch_inputs)[0]) * 100)
 
 max_q = 35.0
 
@@ -694,7 +717,7 @@ metric_columns = st.columns(4, gap="medium")
 
 metrics = [
     ("LAUNCH STATUS", launch_status, "rocket"),
-    ("DELAY RISK (ML MODEL)", "N/A" if risk is None else f"{risk}%", "alert"),
+    ("SLIP RISK (ML, 12 H+)", "N/A" if slip_risk is None else f"{slip_risk}%", "alert"),
     ("MAX DYNAMIC PRESSURE", f"{max_q:.1f} kPa", "wind"),
     ("SURFACE WIND", f"{wind_speed:.2f} m/s", "wind"),
 ]
@@ -713,13 +736,16 @@ else:
     banner_class = "status-nogo"
     banner_text = "NO-GO — CONDITIONS EXCEED SIMULATED LAUNCH CRITERIA"
 
+delay_text = "N/A" if delay_risk is None else f"{delay_risk}%"
+
 st.markdown(
     f"""
     <div class="status-banner {banner_class}">
         <span>● &nbsp;{banner_text}</span>
         <span class="status-note">
-            Delay risk is the ML model's chance of a 3+ day slip (ROC-AUC {MODEL_ROC_AUC:.2f}, a rough
-            guide). GO/NO-GO is a simulated wind rule.
+            Slip risk is the ML chance of launching 12+ h late (ROC-AUC {SLIP_MODEL_ROC_AUC:.2f}, a rough
+            guide; sharpest once a GO % is entered). 3+ day delay risk: {delay_text}.
+            GO/NO-GO is a simulated wind rule.
         </span>
     </div>
     """,
@@ -1519,14 +1545,15 @@ flight_briefing = {
     "payload_mass_kg": mass,
     "weather": weather,
     "wind_speed_mps": wind_speed,
-    "temperature_c": temperature_c,
+    "gust_speed_mps": gust_speed,
     "precipitation_mm": precipitation_mm,
     "cloud_cover_pct": cloud_cover_pct,
     "weather_go_pct": weather_go_pct,
     "launch_status": launch_status,
-    "delay_risk_percent": risk,
+    "slip_risk_percent": slip_risk,
+    "delay_risk_percent": delay_risk,
     "max_q_kpa": max_q,
-    "data_source": "Delay risk from the ML delay model; status, Max Q and trajectory are illustrative",
+    "data_source": "Slip and delay risk from the ML models; status, Max Q and trajectory are illustrative",
 }
 
 json_col, csv_col = st.columns(2, gap="medium")
