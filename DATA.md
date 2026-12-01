@@ -24,7 +24,7 @@ Look-up reference for the data Liftoff uses: where it comes from, what the field
 | Source | Origin / URL | Access method | License | Sensitivity | Notes |
 |---|---|---|---|---|---|
 | Launch Library 2 (LL2) API | `https://ll.thespacedevs.com/2.3.0` ([docs](https://thespacedevs.com/llapi), by The Space Devs) | Public HTTPS GET, JSON, no auth (free tier) | No named licence. The Space Devs' terms: free to use in any way, attribution optional but encouraged ([§3.4](#34-licensing)) | Public, no PII | Free tier is **15 unauthenticated requests per hour**. Covers all providers and historical launches; we fetch SpaceX only. Also the source of the schedule notes (`updates`) behind the delay label. Replaces the SpaceX community API. |
-| Open-Meteo Historical Weather API | `https://archive-api.open-meteo.com/v1/archive` | Public HTTPS GET, JSON, no key (free tier) | CC BY 4.0. The free API is for **non-commercial use only** | Public, no PII | Attribution required: a "Weather data by Open-Meteo.com" link wherever the data is shown ([§4.6](#46-licensing-and-attribution)). Backed by ERA5 / ERA5-Land reanalysis. Surface variables only: the archive endpoint returns nothing for pressure levels. `fetch_weather.py` falls back to `https://historical-forecast-api.open-meteo.com/v1/forecast` for launches the archive cannot serve yet. |
+| Open-Meteo Historical Weather API | `https://archive-api.open-meteo.com/v1/archive` | Public HTTPS GET, JSON, no key (free tier) | CC BY 4.0. The free API is for **non-commercial use only** | Public, no PII | Attribution required: a "Weather data by Open-Meteo.com" link wherever the data is shown ([§4.6](#46-licensing-and-attribution)). Backed by ERA5 / ERA5-Land reanalysis. Surface variables only: the archive endpoint returns nothing for pressure levels. `fetch_weather.py` falls back to `https://historical-forecast-api.open-meteo.com/v1/forecast` for launches the archive cannot serve yet. Since 2026-12-01, `fetch_planned_weather.py` also uses the same two endpoints for **daily** values on each launch's planned day ([§4.8](#48-planned-day-daily-weather)); same source and licence, new use. |
 | NOAA NCEI IGRA2 (Integrated Global Radiosonde Archive) | `https://www.ncei.noaa.gov/pub/data/igra/`. We download `data/data-por/<STATION>-data.txt.zip` | Plain HTTPS download of a zipped fixed-width text file per station (no API, no auth). Cached to `data/raw/igra/` | No licence stated by NCEI; U.S. federal government data, provided without warranty ([§9.1](#91-license-and-attribution)) | Public, no PII | **Source of the `upper_wind_*` columns**; see [§9](#9-high-altitude-winds-noaa-igra2-radiosondes). Measured balloon winds, about 2 soundings a day per station. Credit NOAA NCEI where shown. |
 | GCAT (General Catalog of Artificial Space Objects) | `https://planet4589.org/space/gcat/` by Jonathan McDowell. We download the launch log `https://planet4589.org/space/gcat/tsv/launch/launch.tsv` | Plain HTTPS download of a TSV file (no API, no auth). Cached to `data/raw/gcat_launch.tsv` | CC BY 4.0 (stated on the GCAT site) | Public, no PII | **Source of `payload_mass_kg` only**; see [§8](#8-gcat-payload-mass). Citation required: "data from GCAT (J. McDowell, planet4589.org/space/gcat)". |
 
@@ -205,6 +205,28 @@ Checked 2026-11-17 against the [licence](https://open-meteo.com/en/licence) and 
 
 Follow the [missing-data policy](#2-missing-data-policy): missing numbers stay `null`, and a launch missing a weather value the model uses is left out of training. **How Open-Meteo marks a missing hourly value is not stated in its docs: TBD.** JSON `null` is expected; confirm by checking a response for dates near the 5-day lag and treat any array element that is `null` as missing. Also expect gaps when a launch date is too recent or the launch time is imprecise (`net_precision`).
 
+### 4.8 Planned-day daily weather
+
+Added 2026-12-01 (data subteam decision; see [`MODELING.md`](MODELING.md) §3 for why). `src/data/fetch_planned_weather.py` writes `data/raw/planned_day_weather.csv`: one row per launch that has a baseline target (367 on the 2026-12-01 data), with the weather at the pad on the **UTC day of that target**. The target comes from `train_model.baseline_notes()`; a date-only target is stored as the end of its day, so the script steps back to the day itself.
+
+Request: `daily=wind_speed_10m_max,wind_gusts_10m_max,precipitation_sum,cloud_cover_mean,weather_code` with `timezone=GMT`, one request per pad covering all of its planned days (6 pads, about 6 requests in total). Days the archive has no values for yet are refetched from the historical-forecast endpoint, and `planned_weather_source` records which one was used (all 367 came from `era5_archive` on 2026-12-01).
+
+| Column | Type | Units | Notes |
+|---|---|---|---|
+| `launch_id` | string | | Join key |
+| `planned_target_utc` | datetime | UTC | Baseline target as parsed |
+| `planned_date` | date | UTC day | The day the weather is for |
+| `latitude`, `longitude` | float | degrees | Pad coordinates from `spacex_launches.csv` |
+| `planned_wind_speed_10m_max` | float | km/h | Daily max surface wind (median 20.3, max 72.6) |
+| `planned_wind_gusts_10m_max` | float | km/h | Daily max gust (median 41.4, max 131.8) |
+| `planned_precipitation_sum` | float | mm | Daily total (median 0.2, max 59.6) |
+| `planned_cloud_cover_mean` | float | % | Daily mean |
+| `planned_weather_code` | int | WMO code | Highest code seen on 2026-12-01 was 65 (heavy rain) |
+| `planned_thunderstorm` | 0/1 | | 1 for WMO codes 95-99. **Always 0 in the ERA5 archive at these pads**, so it is not a model input |
+| `planned_weather_source` | string | | `era5_archive` or `historical_forecast` |
+
+This is observed (reanalysis) weather for the planned day, not the forecast that was available a week earlier. It is the same idea as the `target_*` columns `eda.py` builds for [§7.5](#75-features-vs-delay), but daily and part of the pipeline.
+
 ---
 
 ## 5. Unit conversions
@@ -239,7 +261,7 @@ data/
 
 | Folder | Holds | Rules |
 |---|---|---|
-| `data/raw/` | Fetcher outputs: `spacex_launches.csv` and `spacex_launch_updates.csv` (from LL2), `historical_weather.csv` (Open-Meteo + IGRA2). Also holds `gcat_launch.tsv`, the GCAT launch log exactly as downloaded ([§8](#8-gcat-payload-mass)), and `igra/`, the zipped IGRA2 station files ([§9](#9-high-altitude-winds-noaa-igra2-radiosondes)) | **Immutable.** Never edit by hand; re-fetch instead. Units are source units (km/h, °C, hPa). |
+| `data/raw/` | Fetcher outputs: `spacex_launches.csv` and `spacex_launch_updates.csv` (from LL2), `historical_weather.csv` (Open-Meteo + IGRA2), `planned_day_weather.csv` (Open-Meteo, [§4.8](#48-planned-day-daily-weather)). Also holds `gcat_launch.tsv`, the GCAT launch log exactly as downloaded ([§8](#8-gcat-payload-mass)), and `igra/`, the zipped IGRA2 station files ([§9](#9-high-altitude-winds-noaa-igra2-radiosondes)) | **Immutable.** Never edit by hand; re-fetch instead. Units are source units (km/h, °C, hPa). |
 | `data/interim/` | Intermediate outputs: unit conversions ([§5](#5-unit-conversions)), type fixes, LL2 launches joined to weather by pad coordinates and time | Reproducible from `raw/` by a tracked script. Safe to delete and regenerate. |
 | `data/processed/` | Final feature tables for the XGBoost models and the dashboard | Reproducible from `interim/`. This is what training and the app read. |
 
@@ -251,6 +273,7 @@ File names are the ones the scripts write:
 |---|---|
 | `data/raw/spacex_launches.csv`, `data/raw/spacex_launch_updates.csv`, `data/raw/gcat_launch.tsv` | `fetch_spacex.py` |
 | `data/raw/historical_weather.csv`, `data/raw/igra/<STATION>-data.txt.zip` | `fetch_weather.py` |
+| `data/raw/planned_day_weather.csv` | `fetch_planned_weather.py` (after `fetch_spacex.py`, before `build_features.py`) |
 | `data/interim/cleaned_launches.csv` | `clean_data.py` |
 | `data/processed/ml_features.csv` | `build_features.py` (what the models read) |
 

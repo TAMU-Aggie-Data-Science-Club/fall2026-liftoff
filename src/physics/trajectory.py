@@ -350,9 +350,11 @@ def predict_success_probability(payload_mass, wind_speed, temperature_c=15.0, pr
     Raises FileNotFoundError if the model file is missing (src/models/train_model.py
     creates it).
 
-    wind_speed and upper_wind_max (strongest high-altitude wind; None = unknown, passed to
-    the model as missing) are in m/s here and are converted to the model's km/h. The other inputs use
-    the model's own units: deg C, mm of precipitation, percent cloud cover.
+    The model's weather is the planned launch day's (MODELING.md section 3): wind_speed (m/s,
+    converted to km/h) is used as the day's max surface wind, precipitation (mm) as the day's
+    total, cloud_cover (%) as the day's mean. The day's max gust is not an input here, so the
+    model treats it as missing. temperature_c and upper_wind_max are not model inputs; they
+    are kept in the signature for the solver and existing callers.
     weather_go_pct is the 45th Weather Squadron "% GO" forecast the user entered, 0-100;
     None means no forecast yet (MODELING.md section 3).
     """
@@ -361,20 +363,18 @@ def predict_success_probability(payload_mass, wind_speed, temperature_c=15.0, pr
         raise FileNotFoundError(
             f"{model_path} not found; run python src/models/train_model.py to create it")
     # Imported here so the solver itself does not need xgboost.
-    from src.models.train_model import low_weather_go_flag, predict_delay_probability
+    from src.models.train_model import model_inputs, predict_delay_probability
 
     with open(model_path, "rb") as file:
         saved = pickle.load(file)
-    features = pd.DataFrame([{
-        "temperature_2m": temperature_c,
-        "wind_speed_10m": abs(wind_speed) * 3.6,
-        "upper_wind_max_kmh": np.nan if upper_wind_max is None else abs(upper_wind_max) * 3.6,
-        "precipitation": precipitation,
-        "cloud_cover": cloud_cover,
-        "payload_mass_kg": payload_mass,
-        "rocket_type": rocket_type,
-        "low_weather_go": low_weather_go_flag(weather_go_pct),
-    }])
+    features = model_inputs(
+        rocket_type,
+        payload_mass,
+        wind_speed_max_kmh=abs(wind_speed) * 3.6,
+        precipitation_mm=precipitation,
+        cloud_cover_pct=cloud_cover,
+        weather_go_pct=weather_go_pct,
+    )
     delay_probability = float(predict_delay_probability(saved, features)[0])
     return 1.0 - delay_probability
 

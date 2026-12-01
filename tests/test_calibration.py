@@ -56,14 +56,14 @@ def test_predict_delay_probability_applies_calibration():
     rng = np.random.default_rng(2)
     n = 200
     df = pd.DataFrame({
-        "temperature_2m": rng.normal(20, 5, n),
-        "wind_speed_10m": rng.uniform(0, 40, n),
-        "precipitation": rng.uniform(0, 2, n),
-        "cloud_cover": rng.uniform(0, 100, n),
+        "planned_wind_speed_10m_max": rng.uniform(0, 40, n),
+        "planned_wind_gusts_10m_max": rng.uniform(10, 80, n),
+        "planned_precipitation_sum": rng.uniform(0, 2, n),
+        "planned_cloud_cover_mean": rng.uniform(0, 100, n),
         "payload_mass_kg": rng.uniform(1000, 17000, n),
         "rocket_type": "Falcon 9",
     })
-    df["is_delayed"] = (df["wind_speed_10m"] + rng.normal(0, 10, n) > 30).astype(int)
+    df["is_delayed"] = (df["planned_wind_speed_10m_max"] + rng.normal(0, 10, n) > 30).astype(int)
     categories = ["Falcon 9"]
     booster = tm.train(df, "is_delayed", categories)
     saved = {

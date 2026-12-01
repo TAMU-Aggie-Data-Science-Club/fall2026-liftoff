@@ -19,11 +19,16 @@ FEATURES_PATH = REPO_ROOT / "data" / "processed" / "ml_features.csv"
 UPDATES_PATH = REPO_ROOT / "data" / "raw" / "spacex_launch_updates.csv"
 MODEL_PATH = REPO_ROOT / "models" / "baseline_model.pkl"
 
+# Shared by both models (decision 2026-12-01). Weather is the forecast-style daily weather on
+# the launch's planned day (fetch_planned_weather.py), not at the actual liftoff: liftoff
+# weather is only known once the launch has already gone, and rockets only lift off in good
+# weather, so it hid the storms that cause slips. planned_thunderstorm is in the data but
+# not used: the ERA5 archive reports no thunderstorm days at these pads.
 NUMERIC_FEATURES = [
-    "temperature_2m",
-    "wind_speed_10m",
-    "precipitation",
-    "cloud_cover",
+    "planned_wind_speed_10m_max",
+    "planned_wind_gusts_10m_max",
+    "planned_precipitation_sum",
+    "planned_cloud_cover_mean",
     "payload_mass_kg",
     "low_weather_go",
 ]
@@ -42,11 +47,19 @@ LOW_WEATHER_GO_PCT = 50
 TARGET_MOVE_TOLERANCE = pd.Timedelta(hours=1)
 
 # Each model: target column, the label value we care about catching, and its name.
-# One model: on time (0) vs delayed (1). The old success/failure model was dropped
-# (2026-11-17); in-flight failures are labelled by launch timing like any other launch.
+# delay: on time (0) vs delayed 3+ days (1), for schedule planning.
+# slip (added 2026-12-01): launched within SLIP_THRESHOLD_HOURS of the plan (0) vs later (1);
+# catches the 1-2 day weather scrubs that the delay target counts as on time.
+# The old success/failure model was dropped (2026-11-17); in-flight failures are labelled by
+# launch timing like any other launch.
 MODELS = {
     "delay": {"target": "is_delayed", "event_value": 1, "event_name": "delays"},
+    "slip": {"target": "is_slipped", "event_value": 1, "event_name": "slips"},
 }
+# Slip definition (data subteam decision 2026-12-01): slipped if the launch came more than
+# 12 h after the same baseline target the delay label uses. 12 h ignores holds within one
+# launch window but still counts 91% of the launches whose LL2 notes blame weather.
+SLIP_THRESHOLD_HOURS = 12
 
 # Delay definition (team decision 2026-11-17, open to change):
 # baseline = latest target time stated in an LL2 note posted at least
@@ -73,14 +86,27 @@ EXCLUDED_LAUNCHES = {
 HOLDOUT_FRACTION = 0.2
 MAX_HOLDOUT_FRACTION = 0.4
 MIN_TEST_EVENTS = 10
+# Worse planned-day weather may only raise the predicted risk, never lower it (2026-12-01).
+# Without this, with ~350 launches, the trees learned noise such as "80 km/h gusts -> safer".
+MONOTONE_INCREASING = [
+    "planned_wind_speed_10m_max",
+    "planned_wind_gusts_10m_max",
+    "planned_precipitation_sum",
+    "planned_cloud_cover_mean",
+    "low_weather_go",
+]
+# Depth 2 / eta 0.05 / 100 rounds is what evaluate.py's tuning picked for both models on the
+# 2026-12-01 data. The old depth 3 / eta 0.1 / 200 rounds overfit the planned-day weather:
+# holdout ROC-AUC 0.39 (delay) and 0.53 (slip), with near-flat or inverted calibration.
 PARAMS = {
     "objective": "binary:logistic",
     "eval_metric": "logloss",
-    "max_depth": 3,
-    "eta": 0.1,
+    "max_depth": 2,
+    "eta": 0.05,
     "seed": 42,
+    "monotone_constraints": {feature: 1 for feature in MONOTONE_INCREASING},
 }
-NUM_BOOST_ROUND = 200
+NUM_BOOST_ROUND = 100
 
 # Calibration (MODELING.md §5.1): the balanced class weights, and delays falling from ~30%
 # (2021-24) to ~10% (2025-26), make the raw scores far too high to read as a probability.
@@ -182,13 +208,28 @@ def baseline_notes(launches: pd.DataFrame) -> pd.DataFrame:
     return early.groupby("launch_id")[["target", "created_on"]].last()
 
 
+def baseline_gap(launches: pd.DataFrame) -> pd.Series:
+    """Actual launch minus baseline target per launch (NaT when there is no baseline)."""
+    baseline = baseline_notes(launches)["target"]
+    return launches["launch_timestamp_utc"] - launches["launch_id"].map(baseline)
+
+
 def delay_labels(launches: pd.DataFrame) -> pd.Series:
     """is_delayed per launch (1/0), or NaN when no target was announced early enough."""
-    baseline = baseline_notes(launches)["target"]
-
-    gap = launches["launch_timestamp_utc"] - launches["launch_id"].map(baseline)
+    gap = baseline_gap(launches)
     is_delayed = (gap > delay_threshold(launches)).astype(float)
     return is_delayed.where(gap.notna())
+
+
+def slip_labels(launches: pd.DataFrame) -> pd.Series:
+    """is_slipped per launch (1/0): more than SLIP_THRESHOLD_HOURS after the baseline target.
+
+    NaN when no target was announced early enough. A date-only target counts from the end of
+    its day (parse_note_target), so a launch any time on the planned day is not slipped.
+    """
+    gap = baseline_gap(launches)
+    is_slipped = (gap > pd.Timedelta(hours=SLIP_THRESHOLD_HOURS)).astype(float)
+    return is_slipped.where(gap.notna())
 
 
 def low_weather_go_flag(go_pct: float | None) -> float:
@@ -248,6 +289,7 @@ def load_launches() -> pd.DataFrame:
     )
     df["launch_timestamp_utc"] = pd.to_datetime(df["launch_timestamp_utc"], utc=True)
     df["is_delayed"] = delay_labels(df)
+    df["is_slipped"] = slip_labels(df)
     baseline = baseline_notes(df)
     cutoff = forecast_cutoff(baseline, schedule_notes())
     df["low_weather_go"] = df["launch_id"].map(
@@ -377,16 +419,56 @@ def fit_calibration(df: pd.DataFrame, target: str, rocket_categories: list[str])
     }
 
 
-def predict_delay_probability(saved: dict, features: pd.DataFrame) -> np.ndarray:
-    """Calibrated delay probability from the saved model file (models/baseline_model.pkl).
+def model_inputs(
+    rocket_type: str,
+    payload_mass_kg: float,
+    wind_speed_max_kmh: float | None = None,
+    wind_gusts_max_kmh: float | None = None,
+    precipitation_mm: float | None = None,
+    cloud_cover_pct: float | None = None,
+    weather_go_pct: float | None = None,
+) -> pd.DataFrame:
+    """One launch as a model input row, shared by the dashboard and src/physics.
+
+    Weather is the forecast for the planned launch day (UTC): max wind and max gust in km/h,
+    total precipitation in mm, mean cloud cover in %. weather_go_pct is the 45th Weather
+    Squadron "% GO" the user entered (None = no forecast yet). Any None is passed to the
+    model as missing, which XGBoost handles, but a prediction is better with all of them.
+    """
+    def number(value):
+        return np.nan if value is None else float(value)
+
+    return pd.DataFrame([{
+        "planned_wind_speed_10m_max": number(wind_speed_max_kmh),
+        "planned_wind_gusts_10m_max": number(wind_gusts_max_kmh),
+        "planned_precipitation_sum": number(precipitation_mm),
+        "planned_cloud_cover_mean": number(cloud_cover_pct),
+        "payload_mass_kg": number(payload_mass_kg),
+        "low_weather_go": low_weather_go_flag(weather_go_pct),
+        "rocket_type": rocket_type,
+    }])[FEATURE_COLUMNS]
+
+
+def predict_calibrated(saved: dict, name: str, features: pd.DataFrame) -> np.ndarray:
+    """Calibrated probability from one model ("delay" or "slip") in the saved model file.
 
     Use this when the number is read as a probability or risk. predict_probability()
     gives the raw score, which only ranks launches (it is far too high on average).
     """
-    delay = saved["models"]["delay"]
-    raw = predict_probability(delay["booster"], features, saved["rocket_categories"])
-    calibration = delay["calibration"]
+    model = saved["models"][name]
+    raw = predict_probability(model["booster"], features, saved["rocket_categories"])
+    calibration = model["calibration"]
     return platt(raw, calibration["slope"], calibration["intercept"])
+
+
+def predict_delay_probability(saved: dict, features: pd.DataFrame) -> np.ndarray:
+    """Calibrated chance of a 3+ day delay, from models/baseline_model.pkl."""
+    return predict_calibrated(saved, "delay", features)
+
+
+def predict_slip_probability(saved: dict, features: pd.DataFrame) -> np.ndarray:
+    """Calibrated chance of launching more than SLIP_THRESHOLD_HOURS late."""
+    return predict_calibrated(saved, "slip", features)
 
 
 def roc_auc(labels: np.ndarray, scores: np.ndarray) -> float | None:
@@ -489,6 +571,7 @@ def main() -> None:
                     "baseline_days_before_launch": DELAY_BASELINE_DAYS,
                     "threshold_hours_by_provider": DELAY_THRESHOLD_HOURS_BY_PROVIDER,
                     "default_threshold_hours": DEFAULT_DELAY_THRESHOLD_HOURS,
+                    "slip_threshold_hours": SLIP_THRESHOLD_HOURS,
                 },
             },
             file,
