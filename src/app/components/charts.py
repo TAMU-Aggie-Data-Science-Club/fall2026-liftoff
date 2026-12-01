@@ -1,4 +1,4 @@
-"""Plotly figures for mock rocket trajectory data."""
+"""Plotly figures for rocket trajectories simulated by src/physics."""
 
 from dataclasses import dataclass
 
@@ -17,27 +17,18 @@ class TrajectoryData:
     speed_mps: np.ndarray
 
 
-def generate_mock_trajectory() -> TrajectoryData:
-    """Create deterministic sample data for the trajectory charts."""
-    time_s = np.linspace(0, 180, 181)
-    progress = time_s / time_s[-1]
-    downrange_m = 300_000 * progress**1.15
-    crossrange_m = 12_000 * np.sin(np.pi * progress / 2)
-    altitude_m = 120_000 * (1 - np.exp(-time_s / 42)) * (1 - 0.08 * progress)
+def trajectory_from_simulation(flight) -> TrajectoryData:
+    """Chart data from a src.physics.trajectory.simulate_trajectory() DataFrame.
 
-    downrange_speed = np.gradient(downrange_m, time_s)
-    crossrange_speed = np.gradient(crossrange_m, time_s)
-    altitude_speed = np.gradient(altitude_m, time_s)
-    speed_mps = np.sqrt(
-        downrange_speed**2 + crossrange_speed**2 + altitude_speed**2
-    )
-
+    The solver is 2D (downrange and altitude), so crossrange is zero.
+    """
+    time_s = flight["time_sec"].to_numpy(dtype=float)
     return TrajectoryData(
         time_s=time_s,
-        downrange_m=downrange_m,
-        crossrange_m=crossrange_m,
-        altitude_m=altitude_m,
-        speed_mps=speed_mps,
+        downrange_m=flight["downrange_km"].to_numpy(dtype=float) * 1_000,
+        crossrange_m=np.zeros_like(time_s),
+        altitude_m=flight["altitude_km"].to_numpy(dtype=float) * 1_000,
+        speed_mps=flight["velocity_mps"].to_numpy(dtype=float),
     )
 
 
