@@ -1,5 +1,19 @@
-import time
+import pickle
+import sys
+from pathlib import Path
+
+import pandas as pd
 import streamlit as st
+
+# The app runs as `streamlit run src/app/main.py`; put the repo root on the path to import src.models.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from src.models.train_model import (  # noqa: E402
+    MODEL_PATH,
+    low_weather_go_flag,
+    predict_delay_probability,
+)
 from components.charts import (
     create_3d_trajectory_figure,
     create_altitude_distance_figure,
@@ -239,7 +253,8 @@ with st.sidebar.expander("Rocket Configuration", expanded=True):
     rocket = st.selectbox("Select Rocket", ["Falcon 9", "Falcon Heavy", "Starship"])
 
     st.subheader("Payload Mass")
-    mass = st.slider("Payload Mass (kg)", min_value=10, max_value=1000)
+    # Range covers the historical launches the delay model was trained on (20-18,940 kg).
+    mass = st.slider("Payload Mass (kg)", min_value=0, max_value=20000, value=15500, step=100)
 
 with st.sidebar.expander("Weather and Environment", expanded=True):
     st.subheader("Weather Condition Overrides")
@@ -247,6 +262,22 @@ with st.sidebar.expander("Weather and Environment", expanded=True):
 
     st.subheader("Wind Speed")
     wind_speed = st.number_input("Enter Wind Speed (mph)", min_value=0.0, max_value=100.0, value=10.0)
+
+    # Surface weather at the pad, used by the delay model. Defaults are the training-data medians.
+    st.subheader("Surface Weather")
+    temperature_c = st.number_input("Temperature (°C)", min_value=-20.0, max_value=50.0, value=20.8)
+    precipitation_mm = st.number_input("Precipitation (mm)", min_value=0.0, max_value=50.0, value=0.0)
+    cloud_cover_pct = st.number_input("Cloud Cover (%)", min_value=0.0, max_value=100.0, value=44.5)
+
+    st.subheader("Weather GO Forecast")
+    weather_go_pct = st.number_input(
+        "45th Weather Squadron GO % (optional)",
+        min_value=0.0,
+        max_value=100.0,
+        value=None,
+        placeholder="Leave empty if no forecast yet",
+        help="Usually posted 1-2 days before launch. Only whether it is under 50% affects the prediction.",
+    )
 
     st.subheader("Launch Site Selection")
     launch_site = st.selectbox("Select Launch Site", ["Cape Canaveral (SLC-40)", "Vandenberg (SLC-4E)", "Boca Chica (Starbase)"])
@@ -264,13 +295,43 @@ input_data = {
     "launch_site": launch_site,
 }
 
+MPH_TO_KMH = 1.609344  # the model's wind_speed_10m is in km/h
+
+
+@st.cache_resource
+def load_delay_model():
+    """The saved delay model, or None if it has not been trained on this machine yet."""
+    if not MODEL_PATH.exists():
+        return None
+    with open(MODEL_PATH, "rb") as file:
+        return pickle.load(file)
+
+
+def delay_features() -> pd.DataFrame:
+    """One row in the delay model's input format, built from the sidebar."""
+    return pd.DataFrame([{
+        "temperature_2m": temperature_c,
+        "wind_speed_10m": wind_speed * MPH_TO_KMH,
+        "precipitation": precipitation_mm,
+        "cloud_cover": cloud_cover_pct,
+        "payload_mass_kg": mass,
+        "low_weather_go": low_weather_go_flag(weather_go_pct),
+        "rocket_type": rocket,
+    }])
+
+
 # --- Validation & Processing ---
 if launch_button:
     if wind_speed < 0 or wind_speed > 100:
         st.error("Wind speed must be between 0 and 100 mph.")
     else:
         with st.spinner("Processing Trajectory & Risk Models..."):
-            time.sleep(1)  # Simulated execution pause
+            delay_model = load_delay_model()
+            if delay_model is None:
+                st.session_state.pop("delay_probability", None)
+            else:
+                probability = predict_delay_probability(delay_model, delay_features())[0]
+                st.session_state["delay_probability"] = float(probability)
 
 # --- Visualizations & Navigation ---
 tab1, tab2, tab3 = st.tabs(["Flight Simulation", "ML Analytics", "Telemetry Comparison"])
@@ -321,13 +382,31 @@ with tab1:
 with tab2:
     st.subheader("ML Analytics")
     st.write("Machine learning predictive models for launch delays and risk analysis.")
-    col1, col2 = st.columns(2)
-    with col1:
-        with st.container(border=True):
-            st.metric(label="Model ROC-AUC Score", value="0.89", delta="+0.04")
-    with col2:
-        with st.container(border=True):
-            st.metric(label="Predicted Delay Risk", value="12%", delta="-3%")
+    if load_delay_model() is None:
+        st.warning(
+            "No trained delay model found. Run `python src/models/train_model.py` "
+            "to create models/baseline_model.pkl, then restart the dashboard."
+        )
+    elif "delay_probability" not in st.session_state:
+        st.info("Set the launch inputs in the sidebar and click **Launch Rocket** to predict a delay.")
+    else:
+        delay_probability = st.session_state["delay_probability"]
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            with st.container(border=True):
+                st.metric(label="Predicted Delay Risk", value=f"{delay_probability:.0%}")
+        with col2:
+            with st.container(border=True):
+                st.metric(label="On-Time Probability", value=f"{1 - delay_probability:.0%}")
+        with col3:
+            with st.container(border=True):
+                # Holdout ROC-AUC printed by train_model.py on 2026-12-01.
+                st.metric(label="Model ROC-AUC (holdout)", value="0.63")
+        st.caption(
+            "Delayed = launched more than 3 days (SpaceX) after the date set a week before. "
+            "The model's accuracy is modest (ROC-AUC 0.63; 0.5 is a coin flip), "
+            "so treat the risk as a rough guide. It is sharpest once a weather GO % is entered."
+        )
 
 # Tab 3: Telemetry Comparison
 with tab3:
