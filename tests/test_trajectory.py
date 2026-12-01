@@ -236,10 +236,10 @@ def test_reads_prediction_from_a_saved_model():
     rng = np.random.default_rng(0)
     rows = 60
     data = pd.DataFrame({
-        "temperature_2m": rng.uniform(5, 35, rows),
-        "wind_speed_10m": rng.uniform(0, 35, rows),
-        "precipitation": rng.uniform(0, 2, rows),
-        "cloud_cover": rng.uniform(0, 100, rows),
+        "planned_wind_speed_10m_max": rng.uniform(0, 35, rows),
+        "planned_wind_gusts_10m_max": rng.uniform(10, 70, rows),
+        "planned_precipitation_sum": rng.uniform(0, 2, rows),
+        "planned_cloud_cover_mean": rng.uniform(0, 100, rows),
         "payload_mass_kg": rng.uniform(1_000, 20_000, rows),
         "rocket_type": ["Falcon 9"] * rows,
         "is_delayed": rng.integers(0, 2, rows),
@@ -257,8 +257,11 @@ def test_reads_prediction_from_a_saved_model():
         with_go = predict_success_probability(PAYLOAD, 5.0, model_path=model_path,
                                               weather_go_pct=40)
         df = simulate_trajectory_with_risk(PAYLOAD, 5.0, model_path=model_path, t_end=60.0)
-    features = pd.DataFrame([{"temperature_2m": 15.0, "wind_speed_10m": 18.0,
-                              "precipitation": 0.0, "cloud_cover": 0.0,
+    # predict_success_probability's defaults: 5 m/s wind = 18 km/h, no rain, clear sky,
+    # gust unknown.
+    features = pd.DataFrame([{"planned_wind_speed_10m_max": 18.0,
+                              "planned_wind_gusts_10m_max": np.nan,
+                              "planned_precipitation_sum": 0.0, "planned_cloud_cover_mean": 0.0,
                               "payload_mass_kg": PAYLOAD, "rocket_type": "Falcon 9"}])
     raw = float(predict_probability(booster, features, ["Falcon 9"])[0])
     assert np.isclose(1.0 - probability, platt(np.array([raw]), 0.5, 0.0)[0])

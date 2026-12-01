@@ -69,6 +69,8 @@ Input:
 Output:
 - `delay_probability`: Predicted probability that the launch is delayed (more than 72 h past its target for SpaceX), a number between 0 and 1. The on-time probability is `1 - delay_probability`.
 
+**Implemented (2026-12-01):** build the input row with `model_inputs(rocket_type, payload_mass_kg, wind_speed_max_kmh, wind_gusts_max_kmh, precipitation_mm, cloud_cover_pct, weather_go_pct)` from `src.models.train_model`. Weather is the forecast for the planned launch day. Then call `predict_delay_probability(saved, row)` (3+ day delay) or `predict_slip_probability(saved, row)` (more than 12 h late), with `saved` loaded from `models/baseline_model.pkl`. `src/physics/trajectory.py` already uses `model_inputs()`; the dashboard should too, so the input list lives in one place ([`MODELING.md`](MODELING.md) §1, §3).
+
 ### Physics Module (`src.physics`)
 
 Proposed function: `simulate_trajectory(parameters)`
