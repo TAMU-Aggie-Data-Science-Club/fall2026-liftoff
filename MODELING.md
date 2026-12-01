@@ -265,3 +265,7 @@ python src/models/evaluate.py      # writes reports/model_evaluation.json
 ```
 
 All data outputs stay under the git-ignored `data/` folder (see [`DATA.md`](DATA.md)).
+
+**`models/baseline_model.pkl` is committed** (exception approved by the data subteam lead, 2026-12-01). The Streamlit Cloud app can't fetch the data and train when it starts (LL2 allows 15 requests per hour), so it loads this file. After retraining, commit the new file in the same PR as the code change that caused it. The file holds only model weights and settings, no data rows; `random_forest_model.pkl` and `reports/` stay ignored.
+
+`requirements.txt` pins `xgboost==3.4.1` and `pandas==3.1.1`, the versions that wrote the file, because a pickle only reliably loads with the same versions. To upgrade either one, bump the pin, retrain, and commit the new file together. xgboost 3.4.1 needs **Python 3.12 or newer**, so set the Streamlit Cloud app's Python version to 3.12+.

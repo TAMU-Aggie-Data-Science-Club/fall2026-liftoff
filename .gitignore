@@ -16,7 +16,11 @@ data/reference/tle/
 
 # --- Model outputs -------------------------------------------------------
 # Rebuilt by src/models/*.py from the git-ignored data, so never committed.
-/models/
+# Exception (data subteam lead, 2026-12-01): baseline_model.pkl is committed so the
+# Streamlit Cloud app has a model; it can't fetch the data and train on startup.
+# It holds only model weights and settings, no data rows. Re-commit it after retraining.
+/models/*
+!/models/baseline_model.pkl
 /reports/
 
 # --- Common noise ----------------------------------------------------------
