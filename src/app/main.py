@@ -1,15 +1,34 @@
 
 import json
 import math
+import pickle
+import sys
+from pathlib import Path
+
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
+
+# The app runs as `streamlit run src/app/main.py`; put the repo root on the path to import src.models.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from src.models.train_model import (  # noqa: E402
+    MODEL_PATH,
+    model_inputs,
+    predict_delay_probability,
+    predict_slip_probability,
+)
+from src.physics.trajectory import (  # noqa: E402
+    simulate_trajectory,
+    simulate_trajectory_with_risk,
+)
 
 from components.charts import (
     create_3d_trajectory_figure,
     create_altitude_distance_figure,
     create_speed_time_figure,
-    generate_mock_trajectory,
+    trajectory_from_simulation,
 )
 
 
@@ -38,6 +57,7 @@ ICONS = {
     "mountain": '<path d="m8 3 4 8 3-3 7 13H2L8 3Z"/>',
     "gauge": '<path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/><path d="M12 2v2"/><path d="m4.93 4.93 1.42 1.42"/><path d="M2 12h2"/><path d="m19.07 4.93-1.42 1.42"/><path d="M20 12h2"/>',
     "pin": '<path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',
+    "calendar": '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/>',
 }
 
 
@@ -430,11 +450,19 @@ preset_values = {
     },
 }
 
+# Planned-day weather each Weather Condition fills in (all editable afterwards). Wind and gust
+# in m/s like the rest of the sidebar. Storm = 45 km/h wind, 80 km/h gusts, 20 mm rain, full cloud.
+weather_conditions = {
+    "Clear": {"wind_speed": 4.47, "gust_speed": 8.0, "precipitation_mm": 0.0, "cloud_cover_pct": 20.0},
+    "High Winds": {"wind_speed": 13.0, "gust_speed": 25.0, "precipitation_mm": 0.5, "cloud_cover_pct": 60.0},
+    "Storm": {"wind_speed": 12.5, "gust_speed": 22.2, "precipitation_mm": 20.0, "cloud_cover_pct": 100.0},
+}
+
 defaults = {
     "rocket": "Falcon 9",
-    "mass": 10,
+    "mass": 15500,  # median payload of the launches the delay model was trained on
     "weather": "Clear",
-    "wind_speed": 4.47,
+    **weather_conditions["Clear"],
     "mission_preset": "Custom Mission",
 }
 
@@ -443,9 +471,17 @@ for key, value in defaults.items():
         st.session_state[key] = value
 
 
+def apply_weather_condition():
+    for key, value in weather_conditions[st.session_state["weather"]].items():
+        st.session_state[key] = value
+
+
 def apply_preset():
     selected = st.session_state["mission_preset"]
     if selected in preset_values:
+        # The preset's weather condition first, so the preset's own wind speed wins.
+        st.session_state["weather"] = preset_values[selected]["weather"]
+        apply_weather_condition()
         for key, value in preset_values[selected].items():
             st.session_state[key] = value
 
@@ -471,18 +507,22 @@ with st.sidebar:
             key="rocket",
         )
 
+        # Range covers the historical launches the delay model was trained on (20-18,940 kg).
         mass = st.slider(
             "Payload Mass (kg)",
-            min_value=10,
-            max_value=1000,
+            min_value=0,
+            max_value=20000,
+            step=100,
             key="mass",
         )
 
     with st.expander("🌤️ Weather Environment", expanded=True):
         weather = st.selectbox(
             "Weather Condition",
-            ["Clear", "High Winds", "Storm"],
+            list(weather_conditions),
             key="weather",
+            on_change=apply_weather_condition,
+            help="Fills in the wind, gust, rain and cloud fields below.",
         )
 
         wind_speed = st.number_input(
@@ -491,6 +531,26 @@ with st.sidebar:
             step=0.1,
             format="%.2f",
             key="wind_speed",
+        )
+
+        # Forecast for the planned launch day, used by the ML models (MODELING.md §3).
+        gust_speed = st.number_input(
+            "Max Wind Gust (m/s)", min_value=0.0, max_value=60.0, step=0.5, key="gust_speed"
+        )
+        precipitation_mm = st.number_input(
+            "Daily Rain (mm)", min_value=0.0, max_value=100.0, step=0.5, key="precipitation_mm"
+        )
+        cloud_cover_pct = st.number_input(
+            "Mean Cloud Cover (%)", min_value=0.0, max_value=100.0, step=5.0, key="cloud_cover_pct"
+        )
+        weather_go_pct = st.number_input(
+            "Weather GO Forecast % (optional)",
+            min_value=0.0,
+            max_value=100.0,
+            value=None,
+            placeholder="Leave empty if no forecast yet",
+            help="The 45th Weather Squadron's GO %, usually posted 1-2 days before launch. "
+            "Only whether it is under 50% affects the prediction.",
         )
 
     st.markdown(
@@ -516,19 +576,84 @@ with st.sidebar:
 # READINESS ESTIMATES
 # ============================================================
 
-# Illustrative rules until real ML and physics integration.
-
+# GO/NO-GO is an illustrative wind/weather rule until physics integration.
 if weather in ("High Winds", "Storm") or wind_speed >= 17.88:
     launch_status = "NO-GO"
-    risk = 85
 elif wind_speed >= 11.18:
     launch_status = "NO-GO"
-    risk = 55
 else:
     launch_status = "GO"
-    risk = 10
 
-max_q = 35.0
+MPS_TO_KMH = 3.6  # the models' wind inputs are in km/h
+MODEL_ROC_AUC = 0.62  # holdout ROC-AUC of both slip and delay models, MODELING.md §7 (2026-12-01)
+
+
+@st.cache_resource
+def load_models():
+    """The saved models, or None if not trained on this machine yet (or trained before
+    the slip model existed)."""
+    if not MODEL_PATH.exists():
+        return None
+    with open(MODEL_PATH, "rb") as file:
+        saved = pickle.load(file)
+    return saved if "slip" in saved["models"] else None
+
+
+# Risks from the ML models (MODELING.md §1), in percent. Slip = launched 12+ h late, the one
+# weather moves most; delay = 3+ days late.
+saved_models = load_models()
+if saved_models is None:
+    slip_risk = delay_risk = delay_probability = None
+    st.warning(
+        "No up-to-date model file found, so the risks show N/A. Run "
+        "`python src/data/fetch_planned_weather.py`, `python src/data/build_features.py` and "
+        "`python src/models/train_model.py`, then restart the dashboard."
+    )
+else:
+    launch_inputs = model_inputs(
+        rocket,
+        mass,
+        wind_speed_max_kmh=wind_speed * MPS_TO_KMH,
+        wind_gusts_max_kmh=gust_speed * MPS_TO_KMH,
+        precipitation_mm=precipitation_mm,
+        cloud_cover_pct=cloud_cover_pct,
+        weather_go_pct=weather_go_pct,
+    )
+    slip_risk = round(float(predict_slip_probability(saved_models, launch_inputs)[0]) * 100)
+    delay_probability = float(predict_delay_probability(saved_models, launch_inputs)[0])
+    delay_risk = round(delay_probability * 100)
+
+# Simulated first-stage flight (src/physics, PHYSICS.md). The 3+ day delay risk sets the drag
+# margin (PHYSICS.md §9); without a model the flight is nominal. The solver models a Falcon 9
+# first stage whatever rocket is picked, and treats the surface wind as a steady tailwind.
+try:
+    if delay_probability is None:
+        flight = simulate_trajectory(mass, wind_speed)
+    else:
+        flight = simulate_trajectory_with_risk(
+            mass, wind_speed, success_probability=1.0 - delay_probability
+        )
+except (ValueError, RuntimeError) as error:
+    flight = None
+    st.warning(f"The trajectory simulation could not run for these inputs: {error}")
+
+
+def flight_value_at(column, time_s, text):
+    """The simulated flight's `column` at the output row nearest time_s, formatted, or N/A."""
+    if flight is None or time_s is None:
+        return "N/A"
+    row = (flight["time_sec"] - time_s).abs().idxmin()
+    return text.format(flight.loc[row, column])
+
+
+# Telemetry panel: height of the arc, speed at burnout (MECO), and downrange at the top.
+flight_events = {} if flight is None else flight.attrs["events"]
+apogee_text = flight_value_at("altitude_km", flight_events.get("apogee_time_s"), "{:.1f} km")
+meco_speed_text = flight_value_at("velocity_mps", flight_events.get("burnout_time_s"), "{:,.0f} m/s")
+apogee_downrange_text = flight_value_at("downrange_km", flight_events.get("apogee_time_s"), "{:.0f} km")
+
+# Peak dynamic pressure during the climb, kPa (None if the simulation could not run).
+max_q = None if flight is None else flight_events["max_q_pa"] / 1000.0
 
 
 # ============================================================
@@ -624,21 +749,29 @@ st.markdown(
 # FLIGHT READINESS
 # ============================================================
 
-metric_columns = st.columns(4, gap="medium")
-
-metrics = [
-    ("LAUNCH STATUS", launch_status, "rocket"),
-    ("DELAY / FAILURE RISK", f"{risk}%", "alert"),
-    ("MAX DYNAMIC PRESSURE", f"{max_q:.1f} kPa", "wind"),
-    ("SURFACE WIND", f"{wind_speed:.2f} m/s", "wind"),
+# Row 1: the headline numbers (status and both ML risks). Row 2: flight conditions.
+metric_rows = [
+    [
+        ("LAUNCH STATUS", launch_status, "rocket"),
+        ("SLIP RISK (ML, 12 H+)", "N/A" if slip_risk is None else f"{slip_risk}%", "alert"),
+        ("DELAY RISK (ML, 3 DAYS+)", "N/A" if delay_risk is None else f"{delay_risk}%", "calendar"),
+    ],
+    [
+        ("MAX DYNAMIC PRESSURE", "N/A" if max_q is None else f"{max_q:.1f} kPa", "wind"),
+        ("SURFACE WIND", f"{wind_speed:.2f} m/s", "wind"),
+    ],
 ]
 
-for column, (label, value, icon_name) in zip(metric_columns, metrics):
-    with column:
-        st.markdown(
-            metric_card(label, value, icon_name),
-            unsafe_allow_html=True,
-        )
+for row_number, metrics in enumerate(metric_rows):
+    if row_number:
+        # Same spacing between the rows as the "medium" gap between cards.
+        st.markdown('<div style="height:16px"></div>', unsafe_allow_html=True)
+    for column, (label, value, icon_name) in zip(st.columns(len(metrics), gap="medium"), metrics):
+        with column:
+            st.markdown(
+                metric_card(label, value, icon_name),
+                unsafe_allow_html=True,
+            )
 
 if launch_status == "GO":
     banner_class = "status-go"
@@ -652,7 +785,9 @@ st.markdown(
     <div class="status-banner {banner_class}">
         <span>● &nbsp;{banner_text}</span>
         <span class="status-note">
-            Readiness and risk are preliminary estimates pending model integration.
+            Slip and delay risk are ML chances of launching 12+ h and 3+ days late (ROC-AUC about
+            {MODEL_ROC_AUC:.2f}, a rough guide; sharpest once a GO % is entered). GO/NO-GO is a
+            simulated wind rule.
         </span>
     </div>
     """,
@@ -1301,15 +1436,15 @@ with center:
     )
 
 with right:
-    # Placeholder telemetry, pending physics integration.
+    # Key points of the simulated flight (src/physics).
     telemetry_html = f"""
     <div class="dashboard-panel">
         <div class="panel-heading">
             FLIGHT TELEMETRY
         </div>
-        {telemetry_row("mountain", "Altitude / Illustrative", "110.0 km")}
-        {telemetry_row("gauge", "Speed / Illustrative", "2,900 m/s")}
-        {telemetry_row("pin", "Downrange / Illustrative", "300 km")}
+        {telemetry_row("mountain", "Apogee / Simulated", apogee_text)}
+        {telemetry_row("gauge", "Speed at MECO / Simulated", meco_speed_text)}
+        {telemetry_row("pin", "Downrange at Apogee / Simulated", apogee_downrange_text)}
     </div>
     """
     st.markdown(telemetry_html, unsafe_allow_html=True)
@@ -1318,9 +1453,6 @@ with right:
 # ============================================================
 # GRAPH STYLING
 # ============================================================
-
-trajectory = generate_mock_trajectory()
-
 
 def style_plotly(fig, is_3d=False):
     fig.update_layout(
@@ -1367,19 +1499,6 @@ def style_plotly(fig, is_3d=False):
     return fig
 
 
-altitude_fig = style_plotly(
-    create_altitude_distance_figure(trajectory)
-)
-
-speed_fig = style_plotly(
-    create_speed_time_figure(trajectory)
-)
-
-trajectory_fig = style_plotly(
-    create_3d_trajectory_figure(trajectory),
-    is_3d=True,
-)
-
 # ============================================================
 # FLIGHT ANALYTICS
 # ============================================================
@@ -1389,52 +1508,76 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if flight is None:
+    flight_note = "No simulated flight for these inputs."
+else:
+    risk = flight.attrs.get("risk")
+    if risk is None:
+        risk_note = "nominal drag (no delay model loaded)"
+    else:
+        risk_note = f"{risk['risk_level']} delay risk, drag ×{risk['drag_scale']:.2f}"
+    flight_note = f"Simulated Falcon 9 first-stage flight (burn, then unpowered coast); {risk_note}."
+
 st.markdown(
-    '<div class="graph-note">'
-    'Illustrative flight profiles; physics integration pending.'
-    '</div>',
+    f'<div class="graph-note">{flight_note}</div>',
     unsafe_allow_html=True,
 )
 
-altitude_col, speed_col = st.columns(2, gap="medium")
+if flight is not None:
+    trajectory = trajectory_from_simulation(flight)
 
-plot_config = {
-    "responsive": True,
-    "displaylogo": False,
-}
+    altitude_fig = style_plotly(
+        create_altitude_distance_figure(trajectory)
+    )
 
-with altitude_col:
+    speed_fig = style_plotly(
+        create_speed_time_figure(trajectory)
+    )
+
+    trajectory_fig = style_plotly(
+        create_3d_trajectory_figure(trajectory),
+        is_3d=True,
+    )
+
+    altitude_col, speed_col = st.columns(2, gap="medium")
+
+    plot_config = {
+        "responsive": True,
+        "displaylogo": False,
+    }
+
+    with altitude_col:
+        st.markdown(
+            '<div class="graph-label">ALTITUDE PROFILE</div>',
+            unsafe_allow_html=True,
+        )
+        st.plotly_chart(
+            altitude_fig,
+            config=plot_config,
+            key="altitude-distance-chart",
+        )
+
+    with speed_col:
+        st.markdown(
+            '<div class="graph-label">VELOCITY PROFILE</div>',
+            unsafe_allow_html=True,
+        )
+        st.plotly_chart(
+            speed_fig,
+            config=plot_config,
+            key="speed-time-chart",
+        )
+
     st.markdown(
-        '<div class="graph-label">ALTITUDE PROFILE</div>',
+        '<div class="section-title">3D FLIGHT PATH ANALYSIS</div>',
         unsafe_allow_html=True,
     )
+
     st.plotly_chart(
-        altitude_fig,
+        trajectory_fig,
         config=plot_config,
-        key="altitude-distance-chart",
+        key="3d-trajectory-chart",
     )
-
-with speed_col:
-    st.markdown(
-        '<div class="graph-label">VELOCITY PROFILE</div>',
-        unsafe_allow_html=True,
-    )
-    st.plotly_chart(
-        speed_fig,
-        config=plot_config,
-        key="speed-time-chart",
-    )
-
-st.markdown(
-    '<div class="section-title">3D FLIGHT PATH ANALYSIS</div>',
-    unsafe_allow_html=True,
-)
-
-st.plotly_chart(
-    trajectory_fig,
-    config=plot_config,
-    key="3d-trajectory-chart",
-)
 
 
 # ============================================================
@@ -1452,10 +1595,16 @@ flight_briefing = {
     "payload_mass_kg": mass,
     "weather": weather,
     "wind_speed_mps": wind_speed,
+    "gust_speed_mps": gust_speed,
+    "precipitation_mm": precipitation_mm,
+    "cloud_cover_pct": cloud_cover_pct,
+    "weather_go_pct": weather_go_pct,
     "launch_status": launch_status,
-    "estimated_risk_percent": risk,
-    "max_q_kpa": max_q,
-    "data_source": "Illustrative estimates; model integration pending",
+    "slip_risk_percent": slip_risk,
+    "delay_risk_percent": delay_risk,
+    "max_q_kpa": None if max_q is None else round(max_q, 1),
+    "data_source": "Slip and delay risk from the ML models; trajectory and Max Q from the physics solver; "
+    "status is illustrative",
 }
 
 json_col, csv_col = st.columns(2, gap="medium")
