@@ -71,6 +71,8 @@ Output:
 
 **Implemented (2026-12-01):** build the input row with `model_inputs(rocket_type, payload_mass_kg, wind_speed_max_kmh, wind_gusts_max_kmh, precipitation_mm, cloud_cover_pct, weather_go_pct)` from `src.models.train_model`. Weather is the forecast for the planned launch day. Then call `predict_delay_probability(saved, row)` (3+ day delay) or `predict_slip_probability(saved, row)` (more than 12 h late), with `saved` loaded from `models/baseline_model.pkl`. `src/physics/trajectory.py` already uses `model_inputs()`; the dashboard should too, so the input list lives in one place ([`MODELING.md`](MODELING.md) §1, §3).
 
+**Dashboard (2026-12-01):** `src/app/main.py` builds the row with `model_inputs()` from the sidebar: surface wind (m/s, converted to km/h and used as the planned day's max), max gust (m/s, converted to km/h), daily rain (mm), mean cloud cover (%), payload mass (kg), rocket type, and the optional GO %. The Weather Condition dropdown (Clear / High Winds / Storm) fills those weather fields with preset values, which can then be edited. The "Slip Risk" card shows `predict_slip_probability()`, and the status banner also gives the 3+ day delay risk from `predict_delay_probability()`. Both update live as the sidebar changes. Launch site is not a model input. This was wired up while the Dashboard & Integration team was unavailable, so the team should review the interface.
+
 ### Physics Module (`src.physics`)
 
 Proposed function: `simulate_trajectory(parameters)`
@@ -84,6 +86,10 @@ Output:
 - `y`: Vertical position values.
 
 The returned arrays should have matching lengths. The proposed standard is seconds for time and meters for horizontal and vertical positions. These units must be confirmed with the Physics subteam before integration.
+
+**Implemented:** `simulate_trajectory(payload_mass, wind_speed)` and `simulate_trajectory_with_risk(payload_mass, wind_speed, success_probability=...)` in `src/physics/trajectory.py` return a DataFrame with `time_sec`, `altitude_km`, `downrange_km`, `velocity_mps`, plus flight events in `df.attrs["events"]` ([`PHYSICS.md`](PHYSICS.md) §6, §9).
+
+**Dashboard (2026-12-01):** `src/app/main.py` runs `simulate_trajectory_with_risk()` with the sidebar's payload mass and surface wind, and `success_probability = 1 - predict_delay_probability()` (the 3+ day delay model, not the slip model). Without a model file it runs plain `simulate_trajectory()`. The Flight Telemetry panel shows apogee, speed at MECO and downrange at apogee from that flight, and the altitude, speed and 3D charts plot it (`trajectory_from_simulation()` in `src/app/components/charts.py`). The solver is 2D, so the 3D chart lays the flight along a fixed 45° (northeast) heading on East/North axes (`LAUNCH_HEADING_DEG`). The Max Q card shows the solver's peak dynamic pressure. The solver models a Falcon 9 first stage whichever rocket is picked. The GO/NO-GO status is still illustrative.
 
 ### Dashboard Module (`src.app`)
 
@@ -170,4 +176,48 @@ The proposed function interfaces in Section 4 are awaiting confirmation from the
 
 Until then, the proposed interfaces should be treated as planning guidelines rather than completed or verified implementations.
 
+
+# Liftoff — System Architecture & Data Integration
+
+## Streamlit Session State Management (Issue 18)
+
+### Purpose
+
+The dashboard uses Streamlit's `st.session_state` to preserve user selections and calculated results when users interact with the application or switch between tabs.
+
+### Module Location
+
+`src/app/state.py`
+
+This module manages shared session state for the dashboard.
+
+### Session State Keys
+
+| Key | Default Value | Description |
+|---|---|---|
+| `selected_rocket` | `None` | Stores the user's selected rocket. |
+| `payload_mass` | `0.0` | Stores the payload mass. |
+| `wind_speed` | `0.0` | Stores the selected wind speed. |
+| `trajectory_data` | `None` | Stores calculated trajectory results. |
+
+### Integration With Dashboard Components
+
+Dashboard components should import the state initialization function from `src.app.state` and initialize session state before accessing shared values.
+
+User input controls should update the corresponding session state keys. Trajectory visualizations should read `trajectory_data` to display calculated results.
+
+### Data Flow
+
+1. The user selects rocket parameters in the Streamlit dashboard.
+2. The application saves these values in `st.session_state`.
+3. The physics module uses the selected parameters to calculate trajectory data.
+4. The application stores the resulting trajectory data in `st.session_state["trajectory_data"]`.
+5. Plotly visualizations read the stored data and display the trajectory.
+6. Switching between tabs preserves the stored values within the same Streamlit session.
+
+### Error Handling
+
+Session state keys should be initialized before use to prevent missing-key errors. The dashboard should check whether trajectory data is available before attempting to display charts.
+
+The final component import paths and integration behavior will be verified as the dashboard modules are implemented.
 

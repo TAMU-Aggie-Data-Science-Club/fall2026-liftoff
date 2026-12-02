@@ -1,13 +1,9 @@
-"""Plotly figures for mock rocket trajectory data."""
+"""Plotly figures for rocket trajectories simulated by src/physics."""
 
 from dataclasses import dataclass
 
 import numpy as np
 import plotly.graph_objects as go
-
-CHART_BACKGROUND = "rgba(0, 0, 0, 0)"
-CHART_TEXT = "#dce7ff"
-CHART_GRID = "rgba(137, 161, 205, 0.18)"
 
 
 @dataclass(frozen=True)
@@ -21,27 +17,18 @@ class TrajectoryData:
     speed_mps: np.ndarray
 
 
-def generate_mock_trajectory() -> TrajectoryData:
-    """Create deterministic sample data for the trajectory charts."""
-    time_s = np.linspace(0, 180, 181)
-    progress = time_s / time_s[-1]
-    downrange_m = 300_000 * progress**1.15
-    crossrange_m = 12_000 * np.sin(np.pi * progress / 2)
-    altitude_m = 120_000 * (1 - np.exp(-time_s / 42)) * (1 - 0.08 * progress)
+def trajectory_from_simulation(flight) -> TrajectoryData:
+    """Chart data from a src.physics.trajectory.simulate_trajectory() DataFrame.
 
-    downrange_speed = np.gradient(downrange_m, time_s)
-    crossrange_speed = np.gradient(crossrange_m, time_s)
-    altitude_speed = np.gradient(altitude_m, time_s)
-    speed_mps = np.sqrt(
-        downrange_speed**2 + crossrange_speed**2 + altitude_speed**2
-    )
-
+    The solver is 2D (downrange and altitude), so crossrange is zero.
+    """
+    time_s = flight["time_sec"].to_numpy(dtype=float)
     return TrajectoryData(
         time_s=time_s,
-        downrange_m=downrange_m,
-        crossrange_m=crossrange_m,
-        altitude_m=altitude_m,
-        speed_mps=speed_mps,
+        downrange_m=flight["downrange_km"].to_numpy(dtype=float) * 1_000,
+        crossrange_m=np.zeros_like(time_s),
+        altitude_m=flight["altitude_km"].to_numpy(dtype=float) * 1_000,
+        speed_mps=flight["velocity_mps"].to_numpy(dtype=float),
     )
 
 
@@ -58,21 +45,15 @@ def create_altitude_distance_figure(trajectory: TrajectoryData) -> go.Figure:
             y=altitude_km,
             mode="lines",
             name="Trajectory",
-            line={"color": "#37d7ff", "width": 3},
+            line={"color": "#00a6d6", "width": 3},
             hovertemplate="Distance: %{x:.1f} km<br>Altitude: %{y:.1f} km<extra></extra>",
         )
     )
     figure.update_layout(
-        template="plotly_dark",
-        paper_bgcolor=CHART_BACKGROUND,
-        plot_bgcolor=CHART_BACKGROUND,
-        font={"color": CHART_TEXT},
         title="Altitude vs. Distance",
         title_x=0.5,
         xaxis_title="Distance from launch site (km)",
         yaxis_title="Altitude (km)",
-        xaxis={"gridcolor": CHART_GRID, "zerolinecolor": CHART_GRID},
-        yaxis={"gridcolor": CHART_GRID, "zerolinecolor": CHART_GRID},
         height=400,
         autosize=True,
         margin={"l": 55, "r": 20, "t": 65, "b": 55},
@@ -88,21 +69,15 @@ def create_speed_time_figure(trajectory: TrajectoryData) -> go.Figure:
             y=trajectory.speed_mps,
             mode="lines",
             name="Speed",
-            line={"color": "#ffb86b", "width": 3},
+            line={"color": "#f28e2b", "width": 3},
             hovertemplate="Time: %{x:.1f} s<br>Speed: %{y:.0f} m/s<extra></extra>",
         )
     )
     figure.update_layout(
-        template="plotly_dark",
-        paper_bgcolor=CHART_BACKGROUND,
-        plot_bgcolor=CHART_BACKGROUND,
-        font={"color": CHART_TEXT},
         title="Speed vs. Time",
         title_x=0.5,
         xaxis_title="Time (s)",
         yaxis_title="Speed (m/s)",
-        xaxis={"gridcolor": CHART_GRID, "zerolinecolor": CHART_GRID},
-        yaxis={"gridcolor": CHART_GRID, "zerolinecolor": CHART_GRID},
         height=400,
         autosize=True,
         margin={"l": 55, "r": 20, "t": 65, "b": 55},
@@ -110,39 +85,47 @@ def create_speed_time_figure(trajectory: TrajectoryData) -> go.Figure:
     return figure
 
 
-def create_3d_trajectory_figure(trajectory: TrajectoryData) -> go.Figure:
-    """Build an interactive 3D trajectory figure."""
+# Compass heading the flight is drawn along in the 3D chart: 45 deg = northeast, typical of
+# Cape Canaveral launches to the ISS and Starlink orbits. The solver itself is 2D.
+LAUNCH_HEADING_DEG = 45.0
+
+
+def create_3d_trajectory_figure(
+    trajectory: TrajectoryData, heading_deg: float = LAUNCH_HEADING_DEG
+) -> go.Figure:
+    """Build an interactive 3D trajectory figure, with the flight laid along heading_deg
+    (clockwise from north) on East/North ground axes. Crossrange is positive to the right."""
+    heading = np.radians(heading_deg)
+    east_km = (trajectory.downrange_m * np.sin(heading)
+               + trajectory.crossrange_m * np.cos(heading)) / 1_000
+    north_km = (trajectory.downrange_m * np.cos(heading)
+                - trajectory.crossrange_m * np.sin(heading)) / 1_000
+    downrange_km = np.hypot(trajectory.downrange_m, trajectory.crossrange_m) / 1_000
     figure = go.Figure(
         go.Scatter3d(
-            x=trajectory.downrange_m / 1_000,
-            y=trajectory.crossrange_m / 1_000,
+            x=east_km,
+            y=north_km,
             z=trajectory.altitude_m / 1_000,
             mode="lines",
             name="Trajectory",
             line={"color": trajectory.time_s, "colorscale": "Viridis", "width": 6},
-            customdata=trajectory.time_s,
+            customdata=np.column_stack([trajectory.time_s, downrange_km]),
             hovertemplate=(
-                "Downrange: %{x:.1f} km<br>"
-                "Crossrange: %{y:.1f} km<br>"
+                "East: %{x:.1f} km<br>"
+                "North: %{y:.1f} km<br>"
                 "Altitude: %{z:.1f} km<br>"
-                "Time: %{customdata:.1f} s<extra></extra>"
+                "Downrange: %{customdata[1]:.1f} km<br>"
+                "Time: %{customdata[0]:.1f} s<extra></extra>"
             ),
         )
     )
     figure.update_layout(
-        template="plotly_dark",
-        paper_bgcolor=CHART_BACKGROUND,
-        plot_bgcolor=CHART_BACKGROUND,
-        font={"color": CHART_TEXT},
-        title="3D Flight Trajectory",
+        title=f"3D Flight Trajectory (heading {heading_deg:.0f}°)",
         title_x=0.5,
         scene={
-            "xaxis_title": "Downrange (km)",
-            "yaxis_title": "Crossrange (km)",
+            "xaxis_title": "East (km)",
+            "yaxis_title": "North (km)",
             "zaxis_title": "Altitude (km)",
-            "xaxis": {"backgroundcolor": CHART_BACKGROUND, "gridcolor": CHART_GRID},
-            "yaxis": {"backgroundcolor": CHART_BACKGROUND, "gridcolor": CHART_GRID},
-            "zaxis": {"backgroundcolor": CHART_BACKGROUND, "gridcolor": CHART_GRID},
             "aspectmode": "data",
         },
         height=600,
