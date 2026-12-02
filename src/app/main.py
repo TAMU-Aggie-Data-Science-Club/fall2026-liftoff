@@ -19,12 +19,16 @@ from src.models.train_model import (  # noqa: E402
     predict_delay_probability,
     predict_slip_probability,
 )
+from src.physics.trajectory import (  # noqa: E402
+    simulate_trajectory,
+    simulate_trajectory_with_risk,
+)
 
 from components.charts import (
     create_3d_trajectory_figure,
     create_altitude_distance_figure,
     create_speed_time_figure,
-    generate_mock_trajectory,
+    trajectory_from_simulation,
 )
 
 
@@ -599,7 +603,7 @@ def load_models():
 # weather moves most; delay = 3+ days late.
 saved_models = load_models()
 if saved_models is None:
-    slip_risk = delay_risk = None
+    slip_risk = delay_risk = delay_probability = None
     st.warning(
         "No up-to-date model file found, so the risks show N/A. Run "
         "`python src/data/fetch_planned_weather.py`, `python src/data/build_features.py` and "
@@ -616,9 +620,40 @@ else:
         weather_go_pct=weather_go_pct,
     )
     slip_risk = round(float(predict_slip_probability(saved_models, launch_inputs)[0]) * 100)
-    delay_risk = round(float(predict_delay_probability(saved_models, launch_inputs)[0]) * 100)
+    delay_probability = float(predict_delay_probability(saved_models, launch_inputs)[0])
+    delay_risk = round(delay_probability * 100)
 
-max_q = 35.0
+# Simulated first-stage flight (src/physics, PHYSICS.md). The 3+ day delay risk sets the drag
+# margin (PHYSICS.md §9); without a model the flight is nominal. The solver models a Falcon 9
+# first stage whatever rocket is picked, and treats the surface wind as a steady tailwind.
+try:
+    if delay_probability is None:
+        flight = simulate_trajectory(mass, wind_speed)
+    else:
+        flight = simulate_trajectory_with_risk(
+            mass, wind_speed, success_probability=1.0 - delay_probability
+        )
+except (ValueError, RuntimeError) as error:
+    flight = None
+    st.warning(f"The trajectory simulation could not run for these inputs: {error}")
+
+
+def flight_value_at(column, time_s, text):
+    """The simulated flight's `column` at the output row nearest time_s, formatted, or N/A."""
+    if flight is None or time_s is None:
+        return "N/A"
+    row = (flight["time_sec"] - time_s).abs().idxmin()
+    return text.format(flight.loc[row, column])
+
+
+# Telemetry panel: height of the arc, speed at burnout (MECO), and downrange at the top.
+flight_events = {} if flight is None else flight.attrs["events"]
+apogee_text = flight_value_at("altitude_km", flight_events.get("apogee_time_s"), "{:.1f} km")
+meco_speed_text = flight_value_at("velocity_mps", flight_events.get("burnout_time_s"), "{:,.0f} m/s")
+apogee_downrange_text = flight_value_at("downrange_km", flight_events.get("apogee_time_s"), "{:.0f} km")
+
+# Peak dynamic pressure during the climb, kPa (None if the simulation could not run).
+max_q = None if flight is None else flight_events["max_q_pa"] / 1000.0
 
 
 # ============================================================
@@ -722,7 +757,7 @@ metric_rows = [
         ("DELAY RISK (ML, 3 DAYS+)", "N/A" if delay_risk is None else f"{delay_risk}%", "calendar"),
     ],
     [
-        ("MAX DYNAMIC PRESSURE", f"{max_q:.1f} kPa", "wind"),
+        ("MAX DYNAMIC PRESSURE", "N/A" if max_q is None else f"{max_q:.1f} kPa", "wind"),
         ("SURFACE WIND", f"{wind_speed:.2f} m/s", "wind"),
     ],
 ]
@@ -1401,15 +1436,15 @@ with center:
     )
 
 with right:
-    # Placeholder telemetry, pending physics integration.
+    # Key points of the simulated flight (src/physics).
     telemetry_html = f"""
     <div class="dashboard-panel">
         <div class="panel-heading">
             FLIGHT TELEMETRY
         </div>
-        {telemetry_row("mountain", "Altitude / Illustrative", "110.0 km")}
-        {telemetry_row("gauge", "Speed / Illustrative", "2,900 m/s")}
-        {telemetry_row("pin", "Downrange / Illustrative", "300 km")}
+        {telemetry_row("mountain", "Apogee / Simulated", apogee_text)}
+        {telemetry_row("gauge", "Speed at MECO / Simulated", meco_speed_text)}
+        {telemetry_row("pin", "Downrange at Apogee / Simulated", apogee_downrange_text)}
     </div>
     """
     st.markdown(telemetry_html, unsafe_allow_html=True)
@@ -1418,9 +1453,6 @@ with right:
 # ============================================================
 # GRAPH STYLING
 # ============================================================
-
-trajectory = generate_mock_trajectory()
-
 
 def style_plotly(fig, is_3d=False):
     fig.update_layout(
@@ -1467,19 +1499,6 @@ def style_plotly(fig, is_3d=False):
     return fig
 
 
-altitude_fig = style_plotly(
-    create_altitude_distance_figure(trajectory)
-)
-
-speed_fig = style_plotly(
-    create_speed_time_figure(trajectory)
-)
-
-trajectory_fig = style_plotly(
-    create_3d_trajectory_figure(trajectory),
-    is_3d=True,
-)
-
 # ============================================================
 # FLIGHT ANALYTICS
 # ============================================================
@@ -1489,52 +1508,76 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if flight is None:
+    flight_note = "No simulated flight for these inputs."
+else:
+    risk = flight.attrs.get("risk")
+    if risk is None:
+        risk_note = "nominal drag (no delay model loaded)"
+    else:
+        risk_note = f"{risk['risk_level']} delay risk, drag ×{risk['drag_scale']:.2f}"
+    flight_note = f"Simulated Falcon 9 first-stage flight (burn, then unpowered coast); {risk_note}."
+
 st.markdown(
-    '<div class="graph-note">'
-    'Illustrative flight profiles; physics integration pending.'
-    '</div>',
+    f'<div class="graph-note">{flight_note}</div>',
     unsafe_allow_html=True,
 )
 
-altitude_col, speed_col = st.columns(2, gap="medium")
+if flight is not None:
+    trajectory = trajectory_from_simulation(flight)
 
-plot_config = {
-    "responsive": True,
-    "displaylogo": False,
-}
+    altitude_fig = style_plotly(
+        create_altitude_distance_figure(trajectory)
+    )
 
-with altitude_col:
+    speed_fig = style_plotly(
+        create_speed_time_figure(trajectory)
+    )
+
+    trajectory_fig = style_plotly(
+        create_3d_trajectory_figure(trajectory),
+        is_3d=True,
+    )
+
+    altitude_col, speed_col = st.columns(2, gap="medium")
+
+    plot_config = {
+        "responsive": True,
+        "displaylogo": False,
+    }
+
+    with altitude_col:
+        st.markdown(
+            '<div class="graph-label">ALTITUDE PROFILE</div>',
+            unsafe_allow_html=True,
+        )
+        st.plotly_chart(
+            altitude_fig,
+            config=plot_config,
+            key="altitude-distance-chart",
+        )
+
+    with speed_col:
+        st.markdown(
+            '<div class="graph-label">VELOCITY PROFILE</div>',
+            unsafe_allow_html=True,
+        )
+        st.plotly_chart(
+            speed_fig,
+            config=plot_config,
+            key="speed-time-chart",
+        )
+
     st.markdown(
-        '<div class="graph-label">ALTITUDE PROFILE</div>',
+        '<div class="section-title">3D FLIGHT PATH ANALYSIS</div>',
         unsafe_allow_html=True,
     )
+
     st.plotly_chart(
-        altitude_fig,
+        trajectory_fig,
         config=plot_config,
-        key="altitude-distance-chart",
+        key="3d-trajectory-chart",
     )
-
-with speed_col:
-    st.markdown(
-        '<div class="graph-label">VELOCITY PROFILE</div>',
-        unsafe_allow_html=True,
-    )
-    st.plotly_chart(
-        speed_fig,
-        config=plot_config,
-        key="speed-time-chart",
-    )
-
-st.markdown(
-    '<div class="section-title">3D FLIGHT PATH ANALYSIS</div>',
-    unsafe_allow_html=True,
-)
-
-st.plotly_chart(
-    trajectory_fig,
-    config=plot_config,
-    key="3d-trajectory-chart",
-)
 
 
 # ============================================================
@@ -1559,8 +1602,9 @@ flight_briefing = {
     "launch_status": launch_status,
     "slip_risk_percent": slip_risk,
     "delay_risk_percent": delay_risk,
-    "max_q_kpa": max_q,
-    "data_source": "Slip and delay risk from the ML models; status, Max Q and trajectory are illustrative",
+    "max_q_kpa": None if max_q is None else round(max_q, 1),
+    "data_source": "Slip and delay risk from the ML models; trajectory and Max Q from the physics solver; "
+    "status is illustrative",
 }
 
 json_col, csv_col = st.columns(2, gap="medium")
