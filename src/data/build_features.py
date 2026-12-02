@@ -6,6 +6,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 SPACEX_FILE = PROJECT_ROOT / "data" / "raw" / "spacex_launches.csv"
 WEATHER_FILE = PROJECT_ROOT / "data" / "raw" / "historical_weather.csv"
+# Weather on each launch's planned day (fetch_planned_weather.py); only launches with a
+# baseline target have a row.
+PLANNED_WEATHER_FILE = PROJECT_ROOT / "data" / "raw" / "planned_day_weather.csv"
 OUTPUT_FILE = PROJECT_ROOT / "data" / "processed" / "ml_features.csv"
 
 
@@ -66,6 +69,13 @@ def main():
         )
 
     merged = merged.drop(columns=["_merge"])
+
+    # Planned-day weather: the pad coordinates are already in the table, so keep only the
+    # planned_* columns.
+    planned = pd.read_csv(PLANNED_WEATHER_FILE)
+    planned = planned[["launch_id"] + [c for c in planned.columns if c.startswith("planned_")]]
+    merged = pd.merge(merged, planned, on="launch_id", how="left", validate="one_to_one")
+    print(f"Planned-day weather records: {planned['launch_id'].isin(merged['launch_id']).sum()}")
 
     # Save output
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)

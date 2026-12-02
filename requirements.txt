@@ -1,8 +1,10 @@
 streamlit
 plotly
-pandas
+# Pinned to the versions that wrote models/baseline_model.pkl: the pickle only reliably
+# loads with the same xgboost and pandas. Retrain and re-commit the model when bumping them.
+pandas==3.1.1
 numpy
-xgboost
+xgboost==3.4.1
 scipy
 requests
 scikit-learn
